@@ -1,13 +1,15 @@
 // export_completo_combinado.js
-// Descarga TODOS los equipamientos En Servicio (Lampara, Columna, Tablero,
-// Transversal) de las 3 zonas, deduplica por ID y genera un archivo JSON.
-//
-// v2: retry con backoff en login y en descarga de zonas, timeout por request,
-// logging de err.cause, pausa entre zonas.
+// v3: dns ipv4first, Connection: close, 60s pause entre zonas,
+// 4 retries con backoff largo. Mitiga UND_ERR_CONNECT_TIMEOUT.
 
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
+const dns = require("dns");
+
+// FIX IPv6: si el server tiene AAAA pero solo escucha IPv4, undici se traba.
+// Forzamos IPv4 primero.
+dns.setDefaultResultOrder("ipv4first");
 
 try {
   const envPath = path.join(__dirname, ".env");
@@ -74,9 +76,6 @@ function describirError(err) {
   return `${err.message}${cause}`;
 }
 
-// fetch con timeout + reintentos. Devuelve la Response.
-// OJO: no lee el body. Para zonas usamos descargarBufferConReintento,
-// porque el corte suele ocurrir leyendo el body, no en el handshake.
 async function fetchConReintento(url, options = {}, config = {}) {
   const { maxIntentos = 3, backoffMs = 3000, timeoutMs = 30000, etiqueta = "fetch" } = config;
   let ultimoError;
@@ -153,7 +152,7 @@ async function login() {
       ultimoError = err;
       console.error(`[login ${intento}/${maxIntentos}] falló: ${describirError(err)}`);
       if (intento < maxIntentos) {
-        const espera = 2000 * intento; // 2s, 4s
+        const espera = 2000 * intento;
         console.error(`Reintentando login en ${espera}ms...`);
         await sleep(espera);
       }
@@ -162,9 +161,12 @@ async function login() {
   throw new Error(`Login fallido tras ${maxIntentos} intentos: ${describirError(ultimoError)}`);
 }
 
-// Descarga una zona completa (fetch + leer body) con reintentos.
-// El corte en undici suele pasar leyendo el body, así que envolvemos ambos.
-async function descargarZona(cookies, idArea, maxIntentos = 3) {
+// Descarga una zona con retry. Backoff agresivo (30s, 60s, 120s, 240s)
+// para darle tiempo al server si está rate-limiteando.
+async function descargarZona(cookies, idArea) {
+  const maxIntentos = 4;
+  const backoffs = [30000, 60000, 120000, 240000];
+
   const params = new URLSearchParams();
   for (const t of FILTRO_TIPOS) params.append("filtroTipos", String(t));
   params.append("d-5687999-e", "1");
@@ -187,6 +189,9 @@ async function descargarZona(cookies, idArea, maxIntentos = 3) {
         headers: {
           "Cookie": cookieHeader(cookies),
           "Referer": `${BASE}/equipamiento`,
+          // FIX socket muerto: pedimos que el server cierre la conexión
+          // después de esta response. Undici no la va a reusar para la próxima zona.
+          "Connection": "close",
         },
         signal: controller.signal,
       });
@@ -210,8 +215,8 @@ async function descargarZona(cookies, idArea, maxIntentos = 3) {
       const esAbort = err && err.name === "AbortError";
       console.error(`  [zona ${idArea} ${intento}/${maxIntentos}] ${esAbort ? "TIMEOUT" : "ERROR"}: ${describirError(err)}`);
       if (intento < maxIntentos) {
-        const espera = 5000 * intento; // 5s, 10s
-        console.error(`  Reintentando zona ${idArea} en ${espera}ms...`);
+        const espera = backoffs[intento - 1];
+        console.error(`  Reintentando zona ${idArea} en ${espera}ms (${(espera/1000).toFixed(0)}s)...`);
         await sleep(espera);
       }
     }
@@ -232,6 +237,14 @@ function parsearCSV(texto) {
 }
 
 async function main() {
+  // Log de DNS para diagnóstico (una sola vez)
+  try {
+    const addr = await dns.promises.lookup("www.rosario.gob.ar", { all: true });
+    console.log("DNS www.rosario.gob.ar ->", addr.map(a => `${a.address} (family ${a.family})`).join(", "));
+  } catch (e) {
+    console.warn("No se pudo resolver DNS:", e.message);
+  }
+
   const cookies = await login();
 
   console.log("\n== Descargando cada zona por separado ==");
@@ -254,8 +267,8 @@ async function main() {
     console.log(`  Filas nuevas: ${agregadas}, duplicadas (omitidas): ${duplicadas}`);
 
     if (i < ZONAS.length - 1) {
-      console.log("  Pausa de 5s antes de la próxima zona...");
-      await sleep(5000);
+      console.log("  Pausa de 60s antes de la próxima zona...");
+      await sleep(60000);
     }
   }
 
