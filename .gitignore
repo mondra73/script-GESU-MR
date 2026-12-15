@@ -4,3 +4,5 @@ node_modules/
 repo-matalia/
 .env
 documentos
+cruzar_parque.js
+.env-entrada
