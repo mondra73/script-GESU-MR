@@ -2,21 +2,18 @@
 // Descarga TODOS los equipamientos En Servicio (Lampara, Columna, Tablero,
 // Transversal) de las 3 zonas, deduplica por ID y genera un archivo JSON.
 //
-// Requiere Node 18+ (fetch nativo)
-//
-// Credenciales: se leen de variables de entorno USERNAME y PASSWORD
-// (en GitHub Actions se configuran como Secrets)
+// v2: retry con backoff en login y en descarga de zonas, timeout por request,
+// logging de err.cause, pausa entre zonas.
 
 const fs = require("fs");
 const path = require("path");
+const zlib = require("zlib");
 
-// Cargar .env manualmente
 try {
   const envPath = path.join(__dirname, ".env");
   if (fs.existsSync(envPath)) {
     const envContent = fs.readFileSync(envPath, "utf-8");
-    const lines = envContent.split("\n");
-    for (const line of lines) {
+    for (const line of envContent.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       const eqIdx = trimmed.indexOf("=");
@@ -32,7 +29,6 @@ try {
 }
 
 const BASE = "https://www.rosario.gob.ar/gesu-webapp";
-
 const USERNAME = process.env.USERNAME || "";
 const PASSWORD = process.env.PASSWORD || "";
 
@@ -41,16 +37,16 @@ if (!USERNAME || !PASSWORD) {
   process.exit(1);
 }
 
-const FILTRO_TIPOS = [71, 43, 45, 44]; // Lampara, Columna, Tablero, Transversal
-const ZONAS = [25, 26, 27];            // Zona 1, 2, 3 (sin Ascensores)
+const FILTRO_TIPOS = [71, 43, 45, 44];
+const ZONAS = [25, 26, 27];
 
 const FILTRO_CLASIFICACIONES = [
-  318, 277, 310, 624, 616, 623, 618, 617, 619, 628, 630, 615, 311, 622, 315, 608, 609, 610, 611,
-  634, 606, 605, 607, 621, 626, 613, 373, 362, 317, 372, 363, 367, 364, 424, 625, 638, 278, 620,
-  368, 307, 309, 365, 421, 355, 369, 370, 366, 633, 691, 331, 358, 648, 325, 520, 360, 343, 354,
-  522, 329, 359, 692, 324, 523, 322, 332, 627, 632, 313, 276, 319, 320, 374, 321, 323, 316, 423,
-  357, 326, 327, 422, 328, 330, 371, 356, 314, 639, 629, 612, 312, 636, 631, 614, 341, 352, 344,
-  347, 349, 351, 339, 635, 637
+  318,277,310,624,616,623,618,617,619,628,630,615,311,622,315,608,609,610,611,
+  634,606,605,607,621,626,613,373,362,317,372,363,367,364,424,625,638,278,620,
+  368,307,309,365,421,355,369,370,366,633,691,331,358,648,325,520,360,343,354,
+  522,329,359,692,324,523,322,332,627,632,313,276,319,320,374,321,323,316,423,
+  357,326,327,422,328,330,371,356,314,639,629,612,312,636,631,614,341,352,344,
+  347,349,351,339,635,637
 ];
 
 function parseCookies(setCookieHeaders) {
@@ -66,109 +62,171 @@ function parseCookies(setCookieHeaders) {
 }
 
 function cookieHeader(cookies) {
-  return Object.entries(cookies)
-    .map(([k, v]) => `${k}=${v}`)
-    .join("; ");
+  return Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function describirError(err) {
+  const cause = err && err.cause
+    ? ` (cause: ${err.cause.code || err.cause.message || String(err.cause)})`
+    : "";
+  return `${err.message}${cause}`;
+}
+
+// fetch con timeout + reintentos. Devuelve la Response.
+// OJO: no lee el body. Para zonas usamos descargarBufferConReintento,
+// porque el corte suele ocurrir leyendo el body, no en el handshake.
+async function fetchConReintento(url, options = {}, config = {}) {
+  const { maxIntentos = 3, backoffMs = 3000, timeoutMs = 30000, etiqueta = "fetch" } = config;
+  let ultimoError;
+
+  for (let intento = 1; intento <= maxIntentos; intento++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { ...options, signal: controller.signal });
+      clearTimeout(timer);
+      return resp;
+    } catch (err) {
+      clearTimeout(timer);
+      ultimoError = err;
+      const esAbort = err && err.name === "AbortError";
+      console.error(`  [${etiqueta} ${intento}/${maxIntentos}] ${esAbort ? "TIMEOUT" : "ERROR"}: ${describirError(err)}`);
+      if (intento < maxIntentos) {
+        const espera = backoffMs * Math.pow(2, intento - 1);
+        console.error(`  Reintentando en ${espera}ms...`);
+        await sleep(espera);
+      }
+    }
+  }
+  throw ultimoError;
 }
 
 async function login() {
-  let cookies = {};
+  const maxIntentos = 3;
+  let ultimoError;
 
-  const preLoginResp = await fetch(`${BASE}/login`, {
-    method: "GET",
-    redirect: "manual",
-  });
-  const setCookiePre = preLoginResp.headers.getSetCookie
-    ? preLoginResp.headers.getSetCookie()
-    : [];
-  cookies = { ...cookies, ...parseCookies(setCookiePre) };
+  for (let intento = 1; intento <= maxIntentos; intento++) {
+    try {
+      let cookies = {};
 
-  const loginBody = new URLSearchParams({
-    username: USERNAME,
-    password: PASSWORD,
-    login: "",
-  });
+      const preLoginResp = await fetchConReintento(`${BASE}/login`, {
+        method: "GET",
+        redirect: "manual",
+      }, { maxIntentos: 2, backoffMs: 2000, timeoutMs: 30000, etiqueta: "pre-login" });
 
-  const loginResp = await fetch(`${BASE}/j_security_check`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Cookie": cookieHeader(cookies),
-    },
-    body: loginBody.toString(),
-    redirect: "manual",
-  });
+      const setCookiePre = preLoginResp.headers.getSetCookie
+        ? preLoginResp.headers.getSetCookie()
+        : [];
+      cookies = { ...cookies, ...parseCookies(setCookiePre) };
 
-  const setCookieLogin = loginResp.headers.getSetCookie
-    ? loginResp.headers.getSetCookie()
-    : [];
-  cookies = { ...cookies, ...parseCookies(setCookieLogin) };
+      const loginBody = new URLSearchParams({
+        username: USERNAME,
+        password: PASSWORD,
+        login: "",
+      });
 
-  const location = loginResp.headers.get("location") || "";
-  if (loginResp.status !== 302 || location.includes("error")) {
-    throw new Error("Login fallido.");
+      const loginResp = await fetchConReintento(`${BASE}/j_security_check`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Cookie": cookieHeader(cookies),
+        },
+        body: loginBody.toString(),
+        redirect: "manual",
+      }, { maxIntentos: 2, backoffMs: 2000, timeoutMs: 30000, etiqueta: "login-post" });
+
+      const setCookieLogin = loginResp.headers.getSetCookie
+        ? loginResp.headers.getSetCookie()
+        : [];
+      cookies = { ...cookies, ...parseCookies(setCookieLogin) };
+
+      const location = loginResp.headers.get("location") || "";
+      if (loginResp.status !== 302 || location.includes("error")) {
+        throw new Error(`Login fallido (status ${loginResp.status}, location: ${location})`);
+      }
+
+      console.log(`Login OK (intento ${intento}).`);
+      return cookies;
+    } catch (err) {
+      ultimoError = err;
+      console.error(`[login ${intento}/${maxIntentos}] falló: ${describirError(err)}`);
+      if (intento < maxIntentos) {
+        const espera = 2000 * intento; // 2s, 4s
+        console.error(`Reintentando login en ${espera}ms...`);
+        await sleep(espera);
+      }
+    }
   }
-
-  console.log("Login OK.");
-  return cookies;
+  throw new Error(`Login fallido tras ${maxIntentos} intentos: ${describirError(ultimoError)}`);
 }
 
-async function exportarZona(cookies, idArea) {
+// Descarga una zona completa (fetch + leer body) con reintentos.
+// El corte en undici suele pasar leyendo el body, así que envolvemos ambos.
+async function descargarZona(cookies, idArea, maxIntentos = 3) {
   const params = new URLSearchParams();
-  for (const t of FILTRO_TIPOS) {
-    params.append("filtroTipos", String(t));
-  }
+  for (const t of FILTRO_TIPOS) params.append("filtroTipos", String(t));
   params.append("d-5687999-e", "1");
-  for (const c of FILTRO_CLASIFICACIONES) {
-    params.append("filtroClasificaciones", String(c));
-  }
+  for (const c of FILTRO_CLASIFICACIONES) params.append("filtroClasificaciones", String(c));
   params.append("filtroDireccion", "15");
   params.append("6578706f7274", "1");
   params.append("filtroEstados", "5");
   params.append("filtroArea", String(idArea));
 
   const url = `${BASE}/equipamiento?${params.toString()}`;
+  let ultimoError;
 
-  const inicio = Date.now();
-  const resp = await fetch(url, {
-    method: "GET",
-    headers: {
-      "Cookie": cookieHeader(cookies),
-      "Referer": `${BASE}/equipamiento`,
-    },
-  });
+  for (let intento = 1; intento <= maxIntentos; intento++) {
+    const inicio = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 600000); // 10 min
+    try {
+      const resp = await fetch(url, {
+        method: "GET",
+        headers: {
+          "Cookie": cookieHeader(cookies),
+          "Referer": `${BASE}/equipamiento`,
+        },
+        signal: controller.signal,
+      });
 
-  if (!resp.ok) {
-    throw new Error(`Fallo al exportar zona idArea=${idArea}: status ${resp.status}`);
+      if (!resp.ok) throw new Error(`status ${resp.status}`);
+
+      const contentType = resp.headers.get("content-type") || "";
+      if (!contentType.includes("csv")) {
+        const preview = await resp.text().catch(() => "");
+        throw new Error(`content-type inesperado: ${contentType} | preview: ${preview.slice(0, 200)}`);
+      }
+
+      const buffer = Buffer.from(await resp.arrayBuffer());
+      clearTimeout(timer);
+      const tiempo = ((Date.now() - inicio) / 1000).toFixed(1);
+      console.log(`  Zona idArea=${idArea}: ${tiempo}s, ${(buffer.length / 1024 / 1024).toFixed(2)} MB (intento ${intento})`);
+      return buffer.toString("utf8");
+    } catch (err) {
+      clearTimeout(timer);
+      ultimoError = err;
+      const esAbort = err && err.name === "AbortError";
+      console.error(`  [zona ${idArea} ${intento}/${maxIntentos}] ${esAbort ? "TIMEOUT" : "ERROR"}: ${describirError(err)}`);
+      if (intento < maxIntentos) {
+        const espera = 5000 * intento; // 5s, 10s
+        console.error(`  Reintentando zona ${idArea} en ${espera}ms...`);
+        await sleep(espera);
+      }
+    }
   }
-
-  const buffer = Buffer.from(await resp.arrayBuffer());
-  const tiempo = ((Date.now() - inicio) / 1000).toFixed(1);
-
-  const contentType = resp.headers.get("content-type") || "";
-  if (!contentType.includes("csv")) {
-    throw new Error(`Respuesta inesperada para idArea=${idArea} (content-type: ${contentType})`);
-  }
-
-  console.log(`  Zona idArea=${idArea}: ${tiempo}s, ${(buffer.length / 1024 / 1024).toFixed(2)} MB`);
-
-  return buffer.toString("utf8");
+  throw new Error(`Zona ${idArea} falló tras ${maxIntentos} intentos: ${describirError(ultimoError)}`);
 }
 
 function parsearCSV(texto) {
-  const lineas = texto.split("\n").filter(linea => linea.trim() !== "");
+  const lineas = texto.split("\n").filter(l => l.trim() !== "");
   if (lineas.length === 0) return [];
-
   const headers = lineas[0].split(",");
-  const filas = lineas.slice(1);
-
-  return filas.map(linea => {
-    // Split simple por coma (asumimos que no hay comas dentro de los campos)
+  return lineas.slice(1).map(linea => {
     const valores = linea.split(",");
     const obj = {};
-    headers.forEach((header, i) => {
-      obj[header.trim()] = (valores[i] || "").trim();
-    });
+    headers.forEach((h, i) => obj[h.trim()] = (valores[i] || "").trim());
     return obj;
   });
 }
@@ -177,49 +235,41 @@ async function main() {
   const cookies = await login();
 
   console.log("\n== Descargando cada zona por separado ==");
-
   const todasLasFilas = [];
   const idsVistos = new Set();
 
-  for (const idArea of ZONAS) {
+  for (let i = 0; i < ZONAS.length; i++) {
+    const idArea = ZONAS[i];
     console.log(`Zona idArea=${idArea}...`);
-    const texto = await exportarZona(cookies, idArea);
+    const texto = await descargarZona(cookies, idArea);
     const filas = parsearCSV(texto);
 
-    let agregadas = 0;
-    let duplicadas = 0;
-
+    let agregadas = 0, duplicadas = 0;
     for (const fila of filas) {
       const id = fila["ID"] || "";
       if (!id) continue;
-      if (!idsVistos.has(id)) {
-        idsVistos.add(id);
-        todasLasFilas.push(fila);
-        agregadas++;
-      } else {
-        duplicadas++;
-      }
+      if (!idsVistos.has(id)) { idsVistos.add(id); todasLasFilas.push(fila); agregadas++; }
+      else duplicadas++;
     }
-
     console.log(`  Filas nuevas: ${agregadas}, duplicadas (omitidas): ${duplicadas}`);
+
+    if (i < ZONAS.length - 1) {
+      console.log("  Pausa de 5s antes de la próxima zona...");
+      await sleep(5000);
+    }
   }
 
-  // Armar el JSON final
   const resultado = {
     actualizado: new Date().toISOString(),
     total: todasLasFilas.length,
     datos: todasLasFilas,
   };
 
-  // Guardar JSON sin comprimir (para debug local si hace falta)
   const jsonPath = "datos_completos.json";
   fs.writeFileSync(jsonPath, JSON.stringify(resultado), "utf8");
 
-  // Guardar JSON comprimido con gzip (para GitHub, ~15-20 MB)
-  const zlib = require("zlib");
   const gzipPath = "datos_completos.json.gz";
-  const jsonString = JSON.stringify(resultado);
-  const comprimido = zlib.gzipSync(jsonString);
+  const comprimido = zlib.gzipSync(JSON.stringify(resultado));
   fs.writeFileSync(gzipPath, comprimido);
 
   console.log("\n== Resultado ==");
@@ -229,6 +279,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("\nError:", err.message);
+  console.error("\nError:", describirError(err));
   process.exit(1);
 });
